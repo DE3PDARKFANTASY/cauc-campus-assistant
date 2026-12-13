@@ -24,6 +24,7 @@ public class LoginWebViewPlugin extends Plugin {
     public void openPost(PluginCall call) {
         String url = call.getString("url");
         if (url == null || url.length() == 0) { call.reject("url is required"); return; }
+        if (!HttpAllowlist.isAllowed(url)) { call.reject("disallowed-http-url"); return; }
         JSObject fields = call.getObject("fields");
         StringBuilder sb = new StringBuilder();
         if (fields != null) {
@@ -52,12 +53,13 @@ public class LoginWebViewPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void downloadToDownloads(PluginCall call) {
-        String url = normalizeUrl(call.getString("url"));
+    public void downloadToDownloads(final PluginCall call) {
+        final String url = normalizeUrl(call.getString("url"));
         if (url == null || url.length() == 0) { call.reject("url is required"); return; }
-        String filename = call.getString("filename");
+        if (!HttpAllowlist.isAllowed(url)) { call.reject("disallowed-http-url"); return; }
+        final String filename = call.getString("filename");
         JSObject fields = call.getObject("fields");
-        String postBody = null;
+        String postBodyTmp = null;
         if (fields != null && fields.keys().hasNext()) {
             StringBuilder sb = new StringBuilder();
             java.util.Iterator<String> it = fields.keys();
@@ -72,19 +74,27 @@ public class LoginWebViewPlugin extends Plugin {
                       .append(java.net.URLEncoder.encode(v, "UTF-8"));
                 } catch (Exception ignored) {}
             }
-            postBody = sb.toString();
+            postBodyTmp = sb.toString();
         }
-        try {
-            Downloads.Result r = Downloads.save(getContext(), url, filename, postBody);
-            JSObject ret = new JSObject();
-            ret.put("ok", true);
-            ret.put("path", r.path);
-            ret.put("bytes", r.bytes);
-            ret.put("mime", r.mime == null ? "" : r.mime);
-            call.resolve(ret);
-        } catch (Exception e) {
-            call.reject("download-failed", e.getMessage());
-        }
+        final String postBody = postBodyTmp;
+        final android.content.Context appCtx = getContext().getApplicationContext();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Downloads.Result r = Downloads.save(appCtx, url, filename, postBody);
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("path", r.path);
+                    ret.put("bytes", r.bytes);
+                    ret.put("mime", r.mime == null ? "" : r.mime);
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    String msg = (e.getMessage() != null && e.getMessage().length() > 0)
+                            ? e.getMessage() : "download-failed";
+                    call.reject(msg, "download-failed");
+                }
+            }
+        }, "cauc-download").start();
     }
 
 
@@ -375,9 +385,12 @@ public class LoginWebViewPlugin extends Plugin {
         actSL.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                android.webkit.WebView wvTmp = null;
+                final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
                 try {
                     android.webkit.CookieManager.getInstance().setAcceptCookie(true);
-                    final android.webkit.WebView wv = new android.webkit.WebView(getActivity());
+                    final android.webkit.WebView wv = new android.webkit.WebView(actSL);
+                    wvTmp = wv;
                     wv.getSettings().setJavaScriptEnabled(true);
                     wv.getSettings().setDomStorageEnabled(true);
                     wv.getSettings().setUserAgentString(
@@ -389,12 +402,12 @@ public class LoginWebViewPlugin extends Plugin {
                     final int[] submitCount = { 0 };
                     final long[] lastSubmitAt = { 0L };
                     final boolean[] loggedHint = { false };
-                    final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
 
                     final Runnable finishOk = new Runnable() {
                         @Override public void run() {
                             if (done[0]) return;
                             done[0] = true;
+                            h.removeCallbacksAndMessages(null);
                             JSObject ret = new JSObject();
                             ret.put("ok", true);
                             ret.put("finalUrl", String.valueOf(wv.getUrl()));
@@ -414,6 +427,7 @@ public class LoginWebViewPlugin extends Plugin {
                                     @Override public void onReceiveValue(String rv) {
                                         if (done[0] || rv == null || rv.indexOf('1') < 0) return;
                                         done[0] = true;
+                                        h.removeCallbacksAndMessages(null);
                                         android.util.Log.i("CaucSilent", "[reject] WebVPN 拒绝页（校内网络）");
                                         JSObject ret = new JSObject();
                                         ret.put("ok", false);
@@ -484,6 +498,7 @@ public class LoginWebViewPlugin extends Plugin {
                                 android.util.Log.i("CaucSilent", "[httpError] " + code);
                                 if (code >= 400) {
                                     done[0] = true;
+                                    h.removeCallbacksAndMessages(null);
                                     JSObject ret = new JSObject();
                                     ret.put("ok", false);
                                     ret.put("reason", "http-" + code);
@@ -499,6 +514,7 @@ public class LoginWebViewPlugin extends Plugin {
                                 if (done[0] || req == null || !req.isForMainFrame()) return;
                                 android.util.Log.i("CaucSilent", "[recvError] " + (e2 == null ? "" : e2.getErrorCode()));
                                 done[0] = true;
+                                h.removeCallbacksAndMessages(null);
                                 JSObject ret = new JSObject();
                                 ret.put("ok", false);
                                 ret.put("reason", "net-error");
@@ -516,6 +532,7 @@ public class LoginWebViewPlugin extends Plugin {
                         @Override public void run() {
                             if (done[0]) return;
                             done[0] = true;
+                            h.removeCallbacksAndMessages(null);
                             JSObject ret = new JSObject();
                             ret.put("ok", false);
                             ret.put("reason", "silent-login-timeout");
@@ -525,6 +542,8 @@ public class LoginWebViewPlugin extends Plugin {
                         }
                     }, timeoutMs);
                 } catch (Exception e) {
+                    h.removeCallbacksAndMessages(null);
+                    if (wvTmp != null) { try { wvTmp.destroy(); } catch (Exception ignored) {} }
                     call.reject("silentLogin failed: " + e.getMessage());
                 }
             }
@@ -545,23 +564,62 @@ public class LoginWebViewPlugin extends Plugin {
         actS.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                android.webkit.WebView wvTmp = null;
+                final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
                 try {
                     CookieManager.getInstance().setAcceptCookie(true);
-                    final android.webkit.WebView wv = new android.webkit.WebView(getActivity());
+                    final android.webkit.WebView wv = new android.webkit.WebView(actS);
+                    wvTmp = wv;
                     wv.getSettings().setJavaScriptEnabled(true);
                     wv.getSettings().setDomStorageEnabled(true);
                     wv.getSettings().setUserAgentString(
                         wv.getSettings().getUserAgentString() + "lantuMobilecampus lantuMC");
                     final boolean[] done = { false };
+                    final String[] lastUrl = { url };
+                    final Runnable extractTask = new Runnable() {
+                        @Override public void run() {
+                            if (done[0]) return;
+                            done[0] = true;
+                            h.removeCallbacksAndMessages(null);
+                            final JSObject ret = new JSObject();
+                            ret.put("ok", true);
+                            ret.put("finalUrl", lastUrl[0] == null ? "" : lastUrl[0]);
+                            String ck = CookieManager.getInstance().getCookie(url);
+                            ret.put("cookies", ck == null ? "" : ck);
+                            try {
+                                String host = android.net.Uri.parse(url).getHost();
+                                CookieVault.save(actS.getApplicationContext(), host,
+                                    CookieManager.getInstance().getCookie(url));
+                            } catch (Exception ignored) {}
+                            if ("text".equals(c.getString("extract", ""))) {
+                                try {
+                                    wv.evaluateJavascript(
+                                        "(document.body&&document.body.innerText)||''",
+                                        new android.webkit.ValueCallback<String>() {
+                                            @Override public void onReceiveValue(String v) {
+                                                ret.put("text", v == null ? "" : v);
+                                                try { wv.destroy(); } catch (Exception ignored) {}
+                                                c.resolve(ret);
+                                            }
+                                        });
+                                    return;
+                                } catch (Exception ignored) {}
+                            }
+                            try { wv.destroy(); } catch (Exception ignored) {}
+                            c.resolve(ret);
+                        }
+                    };
                     wv.setWebViewClient(new android.webkit.WebViewClient() {
                         @Override
                         public void onPageFinished(final android.webkit.WebView view, final String u) {
                             if (done[0]) return;
+                            lastUrl[0] = u;
                             try {
                                 view.evaluateJavascript(REJECT_JS, new android.webkit.ValueCallback<String>() {
                                     @Override public void onReceiveValue(String rv) {
                                         if (done[0] || rv == null || rv.indexOf('1') < 0) return;
                                         done[0] = true;
+                                        h.removeCallbacksAndMessages(null);
                                         android.util.Log.i("CaucSilent", "[reject] 命中 WebVPN 拒绝页（校内网络）");
                                         JSObject ret = new JSObject();
                                         ret.put("ok", false);
@@ -572,46 +630,48 @@ public class LoginWebViewPlugin extends Plugin {
                                     }
                                 });
                             } catch (Exception ignored) {}
-                            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
-                                @Override public void run() {
-                                    if (done[0]) return;
+                            h.removeCallbacks(extractTask);
+                            h.postDelayed(extractTask, 2500);
+                        }
+                        @Override public void onReceivedHttpError(android.webkit.WebView view,
+                                android.webkit.WebResourceRequest req, android.webkit.WebResourceResponse err) {
+                            try {
+                                if (done[0] || req == null || !req.isForMainFrame() || err == null) return;
+                                int code = err.getStatusCode();
+                                if (code >= 400) {
                                     done[0] = true;
-                                    final JSObject ret = new JSObject();
-                                    ret.put("ok", true);
-                                    ret.put("finalUrl", u == null ? "" : u);
-                                    String ck = CookieManager.getInstance().getCookie(url);
-                                    ret.put("cookies", ck == null ? "" : ck);
-                                    try {
-                                        String host = android.net.Uri.parse(url).getHost();
-                                        CookieVault.save(getContext(), host,
-                                            CookieManager.getInstance().getCookie(url));
-                                    } catch (Exception ignored) {}
-                                    if ("text".equals(c.getString("extract", ""))) {
-                                        try {
-                                            view.evaluateJavascript(
-                                                "(document.body&&document.body.innerText)||''",
-                                                new android.webkit.ValueCallback<String>() {
-                                                    @Override public void onReceiveValue(String v) {
-                                                        ret.put("text", v == null ? "" : v);
-                                                        try { view.destroy(); } catch (Exception ignored) {}
-                                                        c.resolve(ret);
-                                                    }
-                                                });
-                                            return;
-                                        } catch (Exception ignored) {}
-                                    }
+                                    h.removeCallbacksAndMessages(null);
+                                    JSObject ret = new JSObject();
+                                    ret.put("ok", false);
+                                    ret.put("reason", "http-" + code);
+                                    ret.put("finalUrl", String.valueOf(view.getUrl()));
                                     try { view.destroy(); } catch (Exception ignored) {}
                                     c.resolve(ret);
                                 }
-                            }, 2500);
+                            } catch (Exception ignored) {}
+                        }
+                        @Override public void onReceivedError(android.webkit.WebView view,
+                                android.webkit.WebResourceRequest req, android.webkit.WebResourceError e2) {
+                            try {
+                                if (done[0] || req == null || !req.isForMainFrame()) return;
+                                done[0] = true;
+                                h.removeCallbacksAndMessages(null);
+                                JSObject ret = new JSObject();
+                                ret.put("ok", false);
+                                ret.put("reason", "net-error");
+                                ret.put("finalUrl", String.valueOf(view.getUrl()));
+                                try { view.destroy(); } catch (Exception ignored) {}
+                                c.resolve(ret);
+                            } catch (Exception ignored) {}
                         }
                     });
                     wv.loadUrl(url);
-                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                    h.postDelayed(new Runnable() {
                         @Override
                         public void run() {
                             if (done[0]) return;
                             done[0] = true;
+                            h.removeCallbacksAndMessages(null);
                             JSObject ret = new JSObject();
                             ret.put("ok", false);
                             ret.put("reason", "timeout");
@@ -619,7 +679,7 @@ public class LoginWebViewPlugin extends Plugin {
                             ret.put("cookies", ck == null ? "" : ck);
                             try {
                                 String host = android.net.Uri.parse(url).getHost();
-                                CookieVault.save(getContext(), host,
+                                CookieVault.save(actS.getApplicationContext(), host,
                                     CookieManager.getInstance().getCookie(url));
                             } catch (Exception ignored) {}
                             try { wv.destroy(); } catch (Exception ignored) {}
@@ -627,6 +687,8 @@ public class LoginWebViewPlugin extends Plugin {
                         }
                     }, timeoutMs);
                 } catch (Exception e) {
+                    h.removeCallbacksAndMessages(null);
+                    if (wvTmp != null) { try { wvTmp.destroy(); } catch (Exception ignored) {} }
                     call.reject("silent load failed: " + e.getMessage());
                 }
             }
@@ -721,6 +783,12 @@ public class LoginWebViewPlugin extends Plugin {
             int hops = 0, status = 0;
             String finalUrl = url, body = "";
             while (System.currentTimeMillis() < deadline && hops < maxHops) {
+                if (!HttpAllowlist.isAllowed(finalUrl)) {
+                    ret.put("ok", false);
+                    ret.put("error", "disallowed-http-url");
+                    call.resolve(ret);
+                    return;
+                }
                 java.net.URL u = new java.net.URL(finalUrl);
                 conn = (java.net.HttpURLConnection) u.openConnection();
                 conn.setInstanceFollowRedirects(false);
@@ -941,6 +1009,55 @@ public class LoginWebViewPlugin extends Plugin {
         } catch (Throwable e) {
             ret.put("ok", false);
             ret.put("error", String.valueOf(e.getMessage()));
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void credSave(PluginCall call) {
+        String sid = call.getString("sid", "");
+        String pwd = call.getString("pwd", "");
+        boolean ok = CredentialStore.save(getContext(), sid, pwd);
+        JSObject ret = new JSObject();
+        ret.put("ok", ok);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void credLoad(PluginCall call) {
+        String[] pair = CredentialStore.load(getContext());
+        JSObject ret = new JSObject();
+        if (pair != null) {
+            ret.put("ok", true);
+            ret.put("sid", pair[0]);
+            ret.put("pwd", pair[1]);
+        } else {
+            ret.put("ok", false);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void credClear(PluginCall call) {
+        CredentialStore.clear(getContext());
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void bootstrapState(PluginCall call) {
+        JSObject ret = new JSObject();
+        int mask = getContext().getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        ret.put("sysDark", mask == android.content.res.Configuration.UI_MODE_NIGHT_YES);
+        String[] pair = CredentialStore.load(getContext());
+        if (pair != null) {
+            ret.put("hasCred", true);
+            ret.put("sid", pair[0]);
+            ret.put("pwd", pair[1]);
+        } else {
+            ret.put("hasCred", false);
         }
         call.resolve(ret);
     }

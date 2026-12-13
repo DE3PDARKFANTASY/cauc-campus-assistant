@@ -85,6 +85,7 @@ public class LoginWebViewActivity extends AppCompatActivity {
     private LinearLayout topBar;
     private final java.util.ArrayList<ImageView> topIcons = new java.util.ArrayList<ImageView>();
     private View pageRoot;
+    private boolean loginHintSuccess = false;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -372,8 +373,8 @@ public class LoginWebViewActivity extends AppCompatActivity {
         hintView.setText("正在自动登录…");
         hintView.setTextSize(12);
         hintView.setPadding(dp(12), dp(9), dp(12), dp(9));
-        hintView.setBackgroundColor(Color.parseColor("#EEF4FF"));
-        hintView.setTextColor(Color.parseColor("#1B4EA8"));
+        hintView.setBackgroundColor(dark ? 0xFF1E293B : Color.parseColor("#EEF4FF"));
+        hintView.setTextColor(dark ? 0xFF8C97AE : Color.parseColor("#1B4EA8"));
         if (!browseMode) {
             root.addView(hintView, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -410,18 +411,20 @@ public class LoginWebViewActivity extends AppCompatActivity {
                     return true;
                 }
                 if (url != null && url.toLowerCase().startsWith("weixin://")) {
-                    try {
-                        android.content.Intent it = new android.content.Intent(
-                                android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
-                        it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(it);
-                        android.util.Log.i("CaucWV", "weixin scheme -> 拉起微信: " + url);
-                    } catch (Exception e) {
-                        android.util.Log.i("CaucWV", "weixin scheme 拉起失败: " + e);
+                    if (claimExternal()) {
                         try {
-                            android.widget.Toast.makeText(LoginWebViewActivity.this,
-                                    "未安装微信或无法唤起", android.widget.Toast.LENGTH_SHORT).show();
-                        } catch (Throwable ignored) {}
+                            android.content.Intent it = new android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(it);
+                            android.util.Log.i("CaucWV", "weixin scheme -> 拉起微信: " + url);
+                        } catch (Exception e) {
+                            android.util.Log.i("CaucWV", "weixin scheme 拉起失败: " + e);
+                            try {
+                                android.widget.Toast.makeText(LoginWebViewActivity.this,
+                                        "未安装微信或无法唤起", android.widget.Toast.LENGTH_SHORT).show();
+                            } catch (Throwable ignored) {}
+                        }
                     }
                     return true;
                 }
@@ -630,6 +633,10 @@ public class LoginWebViewActivity extends AppCompatActivity {
                                      android.webkit.JsResult result) {
                 android.util.Log.i("CaucJsDlg", "alert: " + message);
                 try { result.confirm(); } catch (Throwable ignored) {}
+                if (autoEval && message != null && message.length() > 0) {
+                    try { Toast.makeText(LoginWebViewActivity.this, message, Toast.LENGTH_LONG).show(); }
+                    catch (Throwable ignored) {}
+                }
                 return true;
             }
 
@@ -922,6 +929,7 @@ public class LoginWebViewActivity extends AppCompatActivity {
         if (browseMode) return false;
         String cur = webView == null ? null : webView.getUrl();
         if (looksLoggedIn(cur) && hasCookie()) {
+            loginHintSuccess = true;
             if (hintView != null) {
                 hintView.setText("✓ 已检测到登录状态，正在返回…");
                 hintView.setBackgroundColor(Color.parseColor("#E8F7EE"));
@@ -1017,7 +1025,12 @@ public class LoginWebViewActivity extends AppCompatActivity {
             for (int i = 0; i < topIcons.size(); i++) topIcons.get(i).setColorFilter(ink);
         } catch (Throwable ignored) {}
         try { if (titleView != null) titleView.setTextColor(ink); } catch (Throwable ignored) {}
-        try { if (hintView != null) hintView.setTextColor(dark ? 0xFF8C97AE : 0xFF6B7280); } catch (Throwable ignored) {}
+        try {
+            if (hintView != null && !loginHintSuccess) {
+                hintView.setBackgroundColor(dark ? 0xFF1E293B : Color.parseColor("#EEF4FF"));
+                hintView.setTextColor(dark ? 0xFF8C97AE : Color.parseColor("#1B4EA8"));
+            }
+        } catch (Throwable ignored) {}
         try { if (pageRoot != null) pageRoot.setBackgroundColor(dark ? Immersive.DARK_BG : Color.WHITE); }
         catch (Throwable ignored) {}
     }

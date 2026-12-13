@@ -66,6 +66,9 @@ public final class CookieHub {
                     dirty = true;
                     continue;
                 }
+                if (isGatewayToken(ck.name) && !CANON_WV_DOMAIN.equalsIgnoreCase(parts[0])) {
+                    dirty = true;
+                }
                 putInternal(ck);
             } catch (Exception ignored) {}
         }

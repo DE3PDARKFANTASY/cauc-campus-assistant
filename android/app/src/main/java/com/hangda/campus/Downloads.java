@@ -64,7 +64,7 @@ public final class Downloads {
     HttpURLConnection conn = null;
     int hops = 0;
     while (true) {
-      conn = open(current, cm.getCookie(current), body != null);
+      conn = open(current, cookieFor(cm, current), body != null);
       if (body != null) {
         conn.setDoOutput(true);
         byte[] ob = body.getBytes("UTF-8");
@@ -131,6 +131,31 @@ public final class Downloads {
       try { if (os != null) os.close(); } catch (Exception ignored) {}
       try { if (in != null) in.close(); } catch (Exception ignored) {}
       try { conn.disconnect(); } catch (Exception ignored) {}
+    }
+  }
+
+  private static String cookieFor(CookieManager cm, String url) {
+    java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<String, String>();
+    mergeCookiePairs(map, cm == null ? null : cm.getCookie(url));
+    try { mergeCookiePairs(map, CookieHub.headerFor(url)); } catch (Throwable ignored) {}
+    if (map.isEmpty()) return "";
+    StringBuilder sb = new StringBuilder();
+    for (java.util.Map.Entry<String, String> e : map.entrySet()) {
+      if (sb.length() > 0) sb.append("; ");
+      sb.append(e.getKey()).append('=').append(e.getValue());
+    }
+    return sb.toString();
+  }
+
+  private static void mergeCookiePairs(java.util.Map<String, String> out, String raw) {
+    if (raw == null || raw.length() == 0) return;
+    for (String pair : raw.split(";")) {
+      String p = pair.trim();
+      int eq = p.indexOf('=');
+      if (eq <= 0) continue;
+      String k = p.substring(0, eq).trim();
+      String v = p.substring(eq + 1).trim();
+      if (k.length() > 0) out.put(k, v);
     }
   }
 

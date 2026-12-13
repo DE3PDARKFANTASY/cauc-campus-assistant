@@ -1,6 +1,6 @@
 {
   "name": "cauc-campus-app",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "一个从零实现的校园 App，但**代码自有、无广告、凭证不出本机**。",
   "main": "index.js",
   "scripts": {
