@@ -1036,7 +1036,8 @@
       { id: 'gc2', groupKey: 'gc2', name: '随机过程与优化', teacher: '刘副教授', room: '南教3-402', day: 2, start: 5, end: 6, weeks: weeks(1, 16), credits: 3.0, type: '研究生', color: 1 },
       { id: 'gc3', groupKey: 'gc3', name: '学术英语写作', teacher: '王老师', room: '外语楼A301', day: 4, start: 1, end: 2, weeks: weeks(1, 12), credits: 2.0, type: '研究生', color: 2 }
     ],
-    venueOrders: []
+    venueOrders: [],
+    shuttleOrders: []
   };
 
   function delay(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -1763,6 +1764,423 @@
     clear: function () { Venue._token = ''; }
   };
 
+  var Shuttle = {
+    _origin: 'http://ec.cauc.edu.cn:8088',
+    _base: 'http://ec.cauc.edu.cn:8088/bcyy',
+    _token: '',
+    _advanceHours: -1,
+    _portalTok: '',
+
+    _str: function (v) { return v == null ? '' : String(v).trim(); },
+    _int: function (v, def) { var n = parseInt(v, 10); return isFinite(n) ? n : (def != null ? def : 0); },
+    _num: function (v, def) { var n = Number(v); return isFinite(n) ? n : (def != null ? def : 0); },
+    _pad2: function (n) { return (n < 10 ? '0' : '') + n; },
+    _fmtDateTime: function (ms) {
+      if (!(ms >= 0)) return '';
+      var d = new Date(ms + 8 * 3600000);
+      return d.getUTCFullYear() + '-' + Shuttle._pad2(d.getUTCMonth() + 1) + '-' + Shuttle._pad2(d.getUTCDate()) +
+        ' ' + Shuttle._pad2(d.getUTCHours()) + ':' + Shuttle._pad2(d.getUTCMinutes()) + ':' + Shuttle._pad2(d.getUTCSeconds());
+    },
+
+    _login: function (forceFreshXzx) {
+      if (forceFreshXzx) {
+        try {
+          localStorage.removeItem('cauc_xzx_token');
+          localStorage.removeItem('cauc_xzx_exp');
+        } catch (e) {}
+      }
+      return RealApi._xzxLogin().then(function (tok) {
+        Shuttle._portalTok = tok;
+        return Shuttle._post('api/h5/Login/HXLogin', { code: tok, source: 6 }, '', '/h5/');
+      }).then(function (res) {
+        if (!res || res.code !== 0) {
+          throw new Error((res && res.msg) || '班车预约登录失败');
+        }
+        var d = res.data || {};
+        var vt = Shuttle._str(d.token);
+        var pre = d.user && d.user.preOrderTimeRange;
+        if (!vt) throw new Error('班车预约登录未返回会话凭证');
+        if (pre == null || !isFinite(Number(pre)) || Number(pre) < 0) {
+          throw new Error('班车预约登录未返回可预约时间范围');
+        }
+        Shuttle._token = vt;
+        Shuttle._advanceHours = Math.floor(Number(pre));
+        return vt;
+      });
+    },
+
+    _post: function (path, body, token, page) {
+      var cleanPath = String(path || '').replace(/^\/+/, '');
+      var url = Shuttle._base + '/' + cleanPath;
+      var headers = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json-patch+json',
+        'Origin': Shuttle._origin,
+        'Referer': Shuttle._base + (page || '/h5/'),
+        'X-Requested-With': 'com.synjones.xuepay.cauc',
+        'Cookie': 'synjones-auth=' + encodeURIComponent(Shuttle._portalTok || '')
+      };
+      if (token) headers.Authorization = 'Bearer ' + token;
+      return Net.request(url, {
+        method: 'POST',
+        headers: headers,
+        data: body || {},
+        timeout: 15000,
+        noHub: true
+      }).then(function (res) {
+        if (res.status === 401) {
+          var e401 = new Error('班车预约会话已过期');
+          e401.sExpired = true;
+          throw e401;
+        }
+        var j = null;
+        try {
+          var raw = res.text();
+          j = raw ? JSON.parse(raw) : null;
+        } catch (e) {}
+        if (j && j.code === 401) {
+          var ej = new Error(j.msg || '班车预约会话已过期');
+          ej.sExpired = true;
+          throw ej;
+        }
+        if (res.status >= 400 && res.status <= 499) {
+          throw new Error('班车预约请求失败（HTTP ' + res.status + '）');
+        }
+        if (res.status !== 200) {
+          throw new Error('班车预约服务暂不可用（HTTP ' + res.status + '）');
+        }
+        if (!j || typeof j !== 'object') {
+          throw new Error('班车预约返回数据格式异常');
+        }
+        return j;
+      });
+    },
+
+    _read: function (path, body, page) {
+      var ensure = function () {
+        if (Shuttle._token && Shuttle._advanceHours >= 0) return Promise.resolve(Shuttle._token);
+        return Shuttle._login(false).catch(function (err) {
+          if (err && err.sExpired) return Shuttle._login(true);
+          throw err;
+        });
+      };
+      return ensure().then(function () {
+        return Shuttle._post(path, body, Shuttle._token, page).catch(function (err) {
+          if (err && err.sExpired) {
+            Shuttle.clear();
+            return Shuttle._login(true).then(function () {
+              return Shuttle._post(path, body, Shuttle._token, page);
+            });
+          }
+          throw err;
+        });
+      }).then(function (res) {
+        if (res.code !== 0) {
+          throw new Error(res.msg || '班车预约接口返回失败');
+        }
+        return res;
+      });
+    },
+
+    _rows: function (path, conditions, page) {
+      var all = [];
+      function nextPage(idx) {
+        return Shuttle._read(path, {
+          isPage: true,
+          pageIndex: idx,
+          pageSize: 10,
+          conditions: conditions || {}
+        }, page).then(function (res) {
+          var pg = res.page;
+          var list = (pg && Array.isArray(pg.data)) ? pg.data : (Array.isArray(res.data) ? res.data : []);
+          for (var i = 0; i < list.length; i++) all.push(list[i]);
+          var pageCount = pg ? Shuttle._int(pg.pageCount, 1) : 1;
+          if (!pg || !list.length || idx >= pageCount || idx >= 30) return all;
+          return nextPage(idx + 1);
+        });
+      }
+      return nextPage(1);
+    },
+
+    _parseTimetableSources: function (html) {
+      if (!html) return [];
+      var re = /<img\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+      var out = [];
+      var seen = {};
+      var m;
+      while ((m = re.exec(String(html))) !== null) {
+        var src = Shuttle._str(m[1] || m[2] || m[3] || '');
+        if (src && !seen[src]) {
+          seen[src] = 1;
+          out.push(src);
+        }
+      }
+      return out;
+    },
+
+    availability: function (trip, nowMs) {
+      var now = nowMs != null ? nowMs : Date.now();
+      if (!trip || !(trip.departure >= 0)) return 'unavailable';
+      if (trip.status != null && trip.status !== '') return 'booked';
+      if (now >= trip.departure) return 'departed';
+      if (trip.closes >= 0 && now > trip.closes) return 'closed';
+      if (trip.opens >= 0 && now < trip.opens) return 'not_open';
+      if (trip.isBusStart === 1) return 'dispatched';
+      if (trip.orderType === 2 || trip.isDisabled !== 1 || trip.isDel !== 1) return 'unavailable';
+      if (trip.seats <= 0) return 'full';
+      if (trip.originalPrice > 0) return 'paid';
+      if (trip.originalPrice === 0) return 'available';
+      return 'unavailable';
+    },
+
+    settings: function () {
+      return Shuttle._read('api/H5/SystemConf/GetSystemConfig', {}, '/h5/').then(function (res) {
+        var d = res.data || {};
+        return {
+          cutoffMinutes: Math.max(Shuttle._int(d.noBuyTicket, 0), 0),
+          notice: Shuttle._str(d.sysNotice),
+          timetableImages: Shuttle._parseTimetableSources(d.graphicEdit || '')
+        };
+      });
+    },
+
+    timetableImage: function (source) {
+      var s = Shuttle._str(source);
+      if (!s) return Promise.reject(new Error('无法读取班车时刻表图片'));
+      if (s.indexOf('data:image/') === 0) return Promise.resolve(s);
+      var targetUrl = '';
+      try {
+        var u = new URL(s, Shuttle._base + '/h5/');
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('不支持的图片协议');
+        targetUrl = u.toString();
+      } catch (e) {
+        return Promise.reject(new Error('无法读取班车时刻表图片'));
+      }
+      var ensure = (Shuttle._token || Shuttle._portalTok) ? Promise.resolve() : Shuttle._login(false).catch(function () {});
+      return ensure.then(function () {
+        var headers = {
+          'Origin': Shuttle._origin,
+          'Referer': Shuttle._base + '/h5/',
+          'X-Requested-With': 'com.synjones.xuepay.cauc'
+        };
+        if (Shuttle._portalTok) headers.Cookie = 'synjones-auth=' + encodeURIComponent(Shuttle._portalTok);
+        if (Shuttle._token) headers.Authorization = 'Bearer ' + Shuttle._token;
+        return Net.request(targetUrl, {
+          method: 'GET',
+          headers: headers,
+          responseType: 'blob',
+          timeout: 15000,
+          noHub: true
+        });
+      }).then(function (res) {
+        if (res.status !== 200) throw new Error('无法读取班车时刻表图片（HTTP ' + res.status + '）');
+        var raw = res.text();
+        if (!raw) throw new Error('无法读取班车时刻表图片');
+        if (raw.indexOf('data:') === 0) return raw;
+        var ct = '';
+        if (res.headers) {
+          var ks = Object.keys(res.headers);
+          for (var i = 0; i < ks.length; i++) {
+            if (ks[i].toLowerCase() === 'content-type') { ct = String(res.headers[ks[i]] || '').split(';')[0].trim(); break; }
+          }
+        }
+        if (ct.indexOf('image/') !== 0) ct = 'image/png';
+        return 'data:' + ct + ';base64,' + raw.replace(/\s+/g, '');
+      });
+    },
+
+    routes: function (date) {
+      return Shuttle._rows('api/H5/ProjectSchedule/QueryByPageProjectInfo', {
+        resourcesName: '',
+        placeId: '',
+        busStartTime: date
+      }, '/h5/').then(function (rows) {
+        return rows.map(function (r) {
+          var from = Shuttle._str(r.placeName);
+          var to = Shuttle._str(r.endPlaceName);
+          var name = Shuttle._str(r.resourcesName) || ((from && to) ? (from + ' → ' + to) : (from || to || '校际班车'));
+          return {
+            id: Shuttle._int(r.projectDetailId, 0),
+            version: Shuttle._int(r.version, 0),
+            from: from,
+            to: to,
+            name: name
+          };
+        }).filter(function (x) { return x.id > 0; });
+      });
+    },
+
+    _mapTrip: function (raw, route, cutoffMinutes) {
+      var dep = Venue._bjMs(raw.busStartTime || '', false);
+      var arr = Venue._bjMs(raw.busEndTime || '', false);
+      var advH = Shuttle._advanceHours;
+      var opens = (dep >= 0 && advH >= 0) ? (dep - advH * 3600000) : -1;
+      var closes = dep >= 0 ? (dep - Math.max(cutoffMinutes || 0, 0) * 60000) : -1;
+      return {
+        id: String(raw.id != null ? raw.id : ((raw.projectTimeSpanId || '') + '-' + (raw.busStartTime || ''))),
+        from: Shuttle._str(raw.placeName) || (route && route.from) || '',
+        to: Shuttle._str(raw.endPlaceName) || (route && route.to) || '',
+        departure: dep,
+        arrival: arr,
+        departureText: Shuttle._str(raw.busStartTime),
+        arrivalText: Shuttle._str(raw.busEndTime),
+        depHm: dep >= 0 ? Venue._fmtHm(dep) : '',
+        arrHm: arr >= 0 ? Venue._fmtHm(arr) : '',
+        opens: opens,
+        closes: closes,
+        seats: Shuttle._int(raw.syCount, 0),
+        capacity: Shuttle._int(raw.placeApacity, 0),
+        status: raw.status == null || raw.status === '' ? null : raw.status,
+        isBusStart: Shuttle._int(raw.isBusStart, 0),
+        orderType: Shuttle._int(raw.orderType, 0),
+        isDisabled: Shuttle._int(raw.isDisabled, 0),
+        isDel: Shuttle._int(raw.isDel, 0),
+        originalPrice: Shuttle._num(raw.originalPrice, -1),
+        raw: Object.assign({}, raw)
+      };
+    },
+
+    trips: function (route, date, cutoffMinutes) {
+      if (!route || !(route.id > 0)) return Promise.resolve([]);
+      return Shuttle._rows('api/H5/ProjectSchedule/QueryByPage', {
+        projectDetailId: Number(route.id),
+        version: Number(route.version || 0),
+        beginTime: date + ' 00:00:00',
+        endTime: date + ' 23:59:59'
+      }, '/h5/pages/shuttleList/shuttleList').then(function (rows) {
+        return rows.map(function (r) {
+          return Shuttle._mapTrip(r, route, cutoffMinutes);
+        }).sort(function (a, b) {
+          return (a.departure || 0) - (b.departure || 0);
+        });
+      });
+    },
+
+    notice: function () {
+      return Shuttle._read('api/h5/Project/GetProjectNotice', {}, '/h5/pages/shuttledetail/shuttledetail').then(function (res) {
+        return Shuttle._str(res.data);
+      });
+    },
+
+    book: function (trip) {
+      if (!trip || Shuttle.availability(trip) !== 'available') {
+        return Promise.resolve({ status: 'failed', message: '此班次当前不可预约，请刷新班次' });
+      }
+      var body = Object.assign({}, trip.raw || {}, {
+        BookableTime: Shuttle._fmtDateTime(trip.opens),
+        isBookableTime: false,
+        isNoBuyTime: false,
+        isOverdue: false
+      });
+      var ensure = Shuttle._token ? Promise.resolve(Shuttle._token) : Shuttle._login(false);
+      return ensure.then(function () {
+        return Shuttle._post('api/H5/Order/Create', body, Shuttle._token, '/h5/pages/shuttledetail/shuttledetail');
+      }).then(function (res) {
+        if (res.code === 0) {
+          return { status: 'success', message: Shuttle._str(res.msg) || '预约成功' };
+        }
+        return { status: 'failed', message: Shuttle._str(res.msg) || '学校未接受预约' };
+      }).catch(function (err) {
+        if (err && err.sExpired) {
+          Shuttle.clear();
+          return { status: 'failed', message: '登录状态已过期，请刷新后重试' };
+        }
+        return { status: 'uncertain', message: ((err && err.message) || '网络异常') + '，请前往「我的预约」核对结果' };
+      });
+    },
+
+    _mapOrder: function (it) {
+      var code = Shuttle._int(it.status, 0);
+      var dispatched = Shuttle._int(it.isBusStart, 0) === 1;
+      var st = Shuttle._str(it.orderStatus);
+      if (!st) {
+        if (code === 1) st = dispatched ? '已排车' : '已预约';
+        else if (code === 2) st = '已完成';
+        else if (code === 3) st = '已取消';
+        else st = '状态待确认';
+      }
+      var b1 = Shuttle._str(it.spanBeginTime);
+      var b2 = Shuttle._str(it.spanEndTime);
+      var o1 = Shuttle._str(it.onshelvesTime);
+      var o2 = Shuttle._str(it.offshelvesTime);
+      var from = Shuttle._str(it.placeName);
+      var to = Shuttle._str(it.endPlaceName);
+      var route = Shuttle._str(it.resourcesName) || ((from && to) ? (from + ' → ' + to) : '校际班车');
+      var ids = (it.orderId && it.orderDetailId && it.projectTimeSpanId) ? {
+        orderId: it.orderId,
+        orderDetailId: it.orderDetailId,
+        projectTimeSpanId: it.projectTimeSpanId
+      } : null;
+      var historical = code !== 1;
+      return {
+        route: route,
+        departure: Shuttle._str(it.busStartTime),
+        timeSpan: (b1 && b2) ? (b1 + ' – ' + b2) : (b1 || b2 || ''),
+        boarding: (o1 && o2) ? (o1 + ' – ' + o2) : (o1 || o2 || ''),
+        createdAt: Shuttle._str(it.createTime),
+        status: st,
+        statusCode: code,
+        dispatched: dispatched,
+        historical: historical,
+        ids: ids,
+        canCancel: !historical && !dispatched && !!ids
+      };
+    },
+
+    orders: function (page) {
+      var p = Math.max(Shuttle._int(page, 1), 1);
+      return Shuttle._read('api/h5/Order/GetOrderDto', {
+        isPage: true,
+        pageIndex: p,
+        pageSize: 10,
+        conditions: {
+          busStartTimeS: '',
+          busStartTimeE: '',
+          orderType: 1
+        }
+      }, '/h5/pages/myorder/myorder').then(function (res) {
+        var pg = res.page || {};
+        var list = Array.isArray(pg.data) ? pg.data : (Array.isArray(res.data) ? res.data : []);
+        var pageCount = Shuttle._int(pg.pageCount, 1);
+        return {
+          orders: list.map(Shuttle._mapOrder),
+          hasMore: p < pageCount
+        };
+      });
+    },
+
+    cancel: function (order) {
+      if (!order || !order.canCancel || !order.ids) {
+        return Promise.resolve({ status: 'failed', message: '该预约当前不可取消' });
+      }
+      var ensure = Shuttle._token ? Promise.resolve(Shuttle._token) : Shuttle._login(false);
+      return ensure.then(function () {
+        return Shuttle._post('api/h5/Order/Cancel', {
+          orderId: order.ids.orderId,
+          orderDetailId: order.ids.orderDetailId,
+          projectTimeSpanId: order.ids.projectTimeSpanId
+        }, Shuttle._token, '/h5/pages/myorder/myorder');
+      }).then(function (res) {
+        if (res.code === 0) {
+          return { status: 'success', message: Shuttle._str(res.msg) || '班车预约已取消' };
+        }
+        return { status: 'failed', message: Shuttle._str(res.msg) || '学校未接受取消请求' };
+      }).catch(function (err) {
+        if (err && err.sExpired) {
+          Shuttle.clear();
+          return { status: 'failed', message: '登录状态已过期，请刷新后重试' };
+        }
+        return { status: 'uncertain', message: ((err && err.message) || '网络异常') + '，请刷新「我的预约」核对结果' };
+      });
+    },
+
+    clear: function () {
+      Shuttle._token = '';
+      Shuttle._advanceHours = -1;
+      Shuttle._portalTok = '';
+    }
+  };
+
   var MockApi = {
     login: function (sid, pwd) {
       return delay(700).then(function () {
@@ -1792,7 +2210,24 @@
         return clone(list).map(function (c) { c.hex = HX[c.color % HX.length]; return c; });
       });
     },
-    getExams: function () { return delay(240).then(function () { return clone(MOCK.exams); }); },
+    getExams: function () {
+      return delay(240).then(function () {
+        var offs = [1, 5, 9, -7];
+        var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+        var colorMap = {};
+        (MOCK.courses || []).forEach(function (c) {
+          if (c && c.name && !colorMap[c.name]) colorMap[c.name] = HX[c.color % HX.length];
+        });
+        var list = clone(MOCK.exams).map(function (e, i) {
+          var d = new Date(Date.now() + 8 * 3600 * 1000 + (offs[i % offs.length] || 1) * 86400000);
+          e.date = d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate());
+          e.status = RealApi._examStatus(e.date, e.time);
+          e.hex = colorMap[e.course] || HX[i % HX.length];
+          return e;
+        });
+        return RealApi._sortExams(list);
+      });
+    },
     getElectricity: function () { return delay(300).then(function () { return clone(MOCK.electricity); }); },
     getNetwork: function () { return delay(260).then(function () { return clone(MOCK.network); }); },
     getNetOverview: function () {
@@ -1830,8 +2265,98 @@
     jxpjLogin: function () {
       return delay(200).then(function () { return { ok: false, message: '（演示模式）不实际登录', mock: true }; });
     },
-    cardLost: function () { return delay(200).then(function () { return { ok: true, msg: '（演示）挂失成功' }; }); },
-    cardUnlost: function () { return delay(200).then(function () { return { ok: true, msg: '（演示）解挂成功' }; }); },
+    getCampusCards: function () {
+      return delay(180).then(function () {
+        var lost = !!(MOCK.card && MOCK.card._lost);
+        return [{
+          account: '100001',
+          sno: MOCK.user.sid,
+          name: MOCK.user.name,
+          cardname: '校园卡',
+          lostflag: lost ? 1 : 0,
+          freezeflag: 0,
+          db_balance: Math.round((MOCK.card.balance || 0) * 100),
+          unsettle_amount: 0
+        }];
+      });
+    },
+    cardKeyboard: function () {
+      return delay(160).then(function () {
+        var digits = ['7', '2', '9', '0', '4', '1', '8', '5', '3', '6'];
+        var imgs = digits.map(function (d) {
+          var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="84" height="48" viewBox="0 0 84 48">' +
+            '<text x="42" y="31" text-anchor="middle" font-family="sans-serif" font-size="22" font-weight="600" fill="#121926">' + d + '</text></svg>';
+          return (typeof btoa === 'function')
+            ? btoa(unescape(encodeURIComponent(svg)))
+            : Buffer.from(svg, 'utf8').toString('base64');
+        });
+        return { uuid: 'demo-kb-uuid', numberKeyboard: digits, numberKeyboardImage: imgs };
+      });
+    },
+    cardLost: function () {
+      return delay(200).then(function () {
+        if (MOCK.card) { MOCK.card._lost = true; MOCK.card.status = '已挂失'; }
+        return { ok: true, msg: '（演示）挂失成功' };
+      });
+    },
+    cardUnlost: function () {
+      return delay(200).then(function () {
+        if (MOCK.card) { MOCK.card._lost = false; MOCK.card.status = '正常'; }
+        return { ok: true, msg: '（演示）解挂成功' };
+      });
+    },
+    cardRechargeOrder: function (amount) {
+      var amt = Number(amount);
+      if (!(amt > 0 && amt <= 9999)) return Promise.reject(new Error('请输入有效充值金额（0.01 ~ 9999 元）'));
+      return delay(200).then(function () {
+        return { ok: true, msg: '（演示）已下单充值 ' + amt.toFixed(2) + ' 元' };
+      });
+    },
+    getPayInfo: function () {
+      return delay(180).then(function () {
+        var lost = !!(MOCK.card && MOCK.card._lost);
+        return [{
+          id: 1,
+          account: '100001',
+          payacc: '###',
+          paytype: '1',
+          name: '校园卡账户',
+          sno: MOCK.user.sid,
+          status: lost ? 0 : 1,
+          lostflag: lost ? 1 : 0,
+          voucherStatus: 0
+        }];
+      });
+    },
+    getPayCodeBatch: function (opt) {
+      opt = opt || {};
+      var prefix = opt.codeType === 'authCode' ? '88' : '26';
+      return delay(200).then(function () {
+        var base = String(Date.now()).slice(-10);
+        var list = [];
+        for (var i = 0; i < 10; i++) {
+          list.push(prefix + base + '0000' + String(10 + i));
+        }
+        return { expires: 60, barcode: list };
+      });
+    },
+    getFoundCards: function (opt) {
+      opt = opt || {};
+      var kw = String(opt.keyword || '').trim().toLowerCase();
+      var all = [
+        { name: '李明', sno: '23010102', addr: '北区一食堂二楼服务台', time: '2026-12-26 11:20:00', tel: '' },
+        { name: '王芳', sno: '23020315', addr: '南区教学楼2号门卫室', time: '2026-12-25 17:45:00', tel: '' },
+        { name: '陈浩', sno: '24040208', addr: '图书馆一楼总服务台', time: '2026-12-25 09:10:00', tel: '' }
+      ];
+      var filtered = kw
+        ? all.filter(function (x) {
+            return (x.name + ' ' + x.sno + ' ' + x.addr).toLowerCase().indexOf(kw) >= 0;
+          })
+        : all;
+      return delay(180).then(function () {
+        return { total: filtered.length, list: filtered };
+      });
+    },
     cardFoundUrl: function () { return Promise.resolve('https://localhost/'); },
     cardOpsUrl: function () { return Promise.resolve('https://localhost/'); },
     getCalendar: function () { return delay(200).then(function () { return clone(MOCK.calendar); }); },
@@ -1866,6 +2391,130 @@
           { id: 'demo-east', name: '东丽校区', categories: { badminton: ['demo-b'], gym: ['demo-g'] } },
           { id: 'demo-ninghe', name: '宁河校区', categories: { badminton: ['demo-b2'], gym: ['demo-g2'] } }
         ];
+      });
+    },
+    shuttleAvailability: function (trip, nowMs) { return Shuttle.availability(trip, nowMs); },
+    shuttleSettings: function () {
+      var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420"><rect width="720" height="420" rx="18" fill="#f7f9fd"/><rect x="24" y="24" width="672" height="58" rx="12" fill="#2c5ce6"/><text x="48" y="61" fill="#fff" font-family="sans-serif" font-size="22" font-weight="700">演示通勤班车时刻表（东丽 ⇄ 宁河）</text><rect x="24" y="102" width="324" height="294" rx="12" fill="#fff" stroke="#dfe6f2"/><text x="44" y="138" fill="#1b263b" font-family="sans-serif" font-size="18" font-weight="700">东丽校区 → 宁河校区</text><text x="44" y="178" fill="#4b5563" font-family="sans-serif" font-size="15">07:30　09:30　12:30</text><text x="44" y="212" fill="#4b5563" font-family="sans-serif" font-size="15">16:30　18:30　20:30</text><text x="44" y="260" fill="#6b7280" font-family="sans-serif" font-size="13">乘车点：东丽校区班车停靠站（单程约 50 分钟）</text><rect x="372" y="102" width="324" height="294" rx="12" fill="#fff" stroke="#dfe6f2"/><text x="392" y="138" fill="#1b263b" font-family="sans-serif" font-size="18" font-weight="700">宁河校区 → 东丽校区</text><text x="392" y="178" fill="#4b5563" font-family="sans-serif" font-size="15">07:30　09:30　12:30</text><text x="392" y="212" fill="#4b5563" font-family="sans-serif" font-size="15">16:30　18:30　20:30</text><text x="392" y="260" fill="#6b7280" font-family="sans-serif" font-size="13">乘车点：宁河校区班车停靠站（仅供参考）</text></svg>';
+      return delay(160).then(function () {
+        return {
+          cutoffMinutes: 120,
+          notice: '请在发车前到指定地点候车（演示模式数据）。',
+          timetableImages: ['data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)]
+        };
+      });
+    },
+    shuttleTimetableImage: function (src) {
+      return delay(80).then(function () { return src; });
+    },
+    shuttleRoutes: function () {
+      return delay(140).then(function () {
+        return [
+          { id: 1, version: 1, name: '东丽-宁河（工作日）', from: '东丽校区', to: '宁河校区' },
+          { id: 2, version: 1, name: '宁河-东丽（工作日）', from: '宁河校区', to: '东丽校区' }
+        ];
+      });
+    },
+    shuttleTrips: function (route, date, cutoffMinutes) {
+      return delay(220).then(function () {
+        var times = [
+          ['07:30', '08:20', 0, 26],
+          ['09:30', '10:20', 0, 18],
+          ['12:30', '13:20', 0, 31],
+          ['16:30', '17:20', 0, 14],
+          ['18:30', '19:20', 0, 22],
+          ['20:30', '21:20', 0, 35]
+        ];
+        var r = route || { id: 1, version: 1, from: '东丽校区', to: '宁河校区' };
+        var bookedMap = {};
+        MOCK.shuttleOrders.forEach(function (o) {
+          if (!o.historical && o._tripKey) bookedMap[o._tripKey] = 1;
+        });
+        Shuttle._advanceHours = 48;
+        return times.map(function (t, idx) {
+          var startStr = date + ' ' + t[0] + ':00';
+          var endStr = date + ' ' + t[1] + ':00';
+          var dep = Venue._bjMs(startStr, false);
+          var arr = Venue._bjMs(endStr, false);
+          var id = 'demo-' + r.id + '-' + date + '-' + idx;
+          var isBooked = !!bookedMap[id];
+          var raw = {
+            id: id,
+            projectDetailId: r.id,
+            version: r.version,
+            placeName: r.from,
+            endPlaceName: r.to,
+            busStartTime: startStr,
+            busEndTime: endStr,
+            syCount: isBooked ? Math.max(t[3] - 1, 0) : t[3],
+            placeApacityNO: 45,
+            status: isBooked ? 1 : null,
+            isBusStart: 0,
+            orderType: 0,
+            isDisabled: 1,
+            isDel: 1,
+            originalPrice: String(t[2])
+          };
+          var mapped = Shuttle._mapTrip(raw, r, cutoffMinutes != null ? cutoffMinutes : 120);
+          mapped.opens = dep >= 0 ? (dep - 48 * 3600000) : -1;
+          return mapped;
+        });
+      });
+    },
+    shuttleNotice: function () {
+      return delay(120).then(function () {
+        return '1. 请提前 10 分钟到达指定候车点候车。\n2. 行程变动请在发车截止时间前及时取消预约。\n3. 以上为演示数据，实际班次以航大通校内服务为准。';
+      });
+    },
+    shuttleBook: function (trip) {
+      return delay(260).then(function () {
+        if (!trip || Shuttle.availability(trip) !== 'available') {
+          return { status: 'failed', message: '此班次当前不可预约，请刷新班次' };
+        }
+        var seq = MOCK.shuttleOrders.length + 1;
+        var oId = 'demo-order-' + Date.now() + '-' + seq;
+        var odId = 'demo-detail-' + seq;
+        var nowStr = Shuttle._fmtDateTime(Date.now());
+        var hm = trip.depHm || '';
+        MOCK.shuttleOrders.unshift({
+          _tripKey: trip.id,
+          route: (trip.from || '') + ' → ' + (trip.to || ''),
+          departure: trip.departureText || '',
+          timeSpan: (trip.depHm || '') + ' – ' + (trip.arrHm || ''),
+          boarding: hm ? (hm + ' 发车前15分钟检票') : '发车前检票',
+          createdAt: nowStr,
+          status: '已预约',
+          statusCode: 1,
+          dispatched: false,
+          historical: false,
+          ids: { orderId: oId, orderDetailId: odId, projectTimeSpanId: 1 },
+          canCancel: true
+        });
+        return { status: 'success', message: '演示预约成功' };
+      });
+    },
+    shuttleOrders: function (page) {
+      return delay(180).then(function () {
+        if ((page || 1) > 1) return { orders: [], hasMore: false };
+        return {
+          orders: MOCK.shuttleOrders.map(function (x) { return clone(x); }),
+          hasMore: false
+        };
+      });
+    },
+    shuttleCancel: function (order) {
+      return delay(220).then(function () {
+        var oId = order && order.ids && order.ids.orderId;
+        for (var i = 0; i < MOCK.shuttleOrders.length; i++) {
+          if (MOCK.shuttleOrders[i].ids && MOCK.shuttleOrders[i].ids.orderId === oId) {
+            MOCK.shuttleOrders[i].status = '已取消';
+            MOCK.shuttleOrders[i].statusCode = 3;
+            MOCK.shuttleOrders[i].historical = true;
+            MOCK.shuttleOrders[i].canCancel = false;
+            return { status: 'success', message: '演示预约已取消' };
+          }
+        }
+        return { status: 'failed', message: '未找到对应预约记录' };
       });
     },
     venueAvailability: function (campus, sport, date) {
@@ -3315,11 +3964,14 @@
       return isNaN(t) ? 0 : t;
     },
     _examStatus: function (date, time) {
-      var hm = String(time || '').split('-');
-      var s = RealApi._examMs(date, hm[0]);
+      var hm = String(time || '').split(/[-~～—–至]/);
+      var tStart = String(hm[0] || '').trim();
+      var tEnd = String(hm[1] || '').trim();
+      var s = RealApi._examMs(date, tStart);
       if (!s) return '未开始';
-      var e2 = hm[1] ? RealApi._examMs(date, hm[1]) : 0;
+      var e2 = tEnd ? RealApi._examMs(date, tEnd) : RealApi._examMs(date, '23:59');
       var now = Date.now();
+      if (!tStart) return now <= e2 ? '未开始' : '已结束';
       if (now < s) return '未开始';
       if (e2 && now <= e2) return '进行中';
       return '已结束';
@@ -3368,7 +4020,9 @@
       if (!list || !list.sort) return list;
       var nowMs = Date.now();
       function ms(e, seg) {
-        return RealApi._examMs(e.date, String(e.time || '').split('-')[seg] || undefined);
+        var hm = String(e.time || '').split(/[-~～—–至]/);
+        var part = String(hm[seg] || '').trim();
+        return RealApi._examMs(e.date, part || (seg === 1 ? '23:59' : undefined));
       }
       list.sort(function (a, b) {
         var ta = ms(a, 0), tb = ms(b, 0);
@@ -3917,32 +4571,337 @@
         return { ok: false, message: msg, needCaptcha: /验证码/.test(msg) };
       });
     },
-    cardLost: function () {
-      var acc = _ecardAccount || '';
-      if (!acc) return Promise.reject(new Error('未获取到一卡通账号，请先在校园卡页刷新一次余额'));
-      return RealApi._bskPost('http://ec.cauc.edu.cn/berserker-app/ykt/tsm/lostCard',
-        { account: acc, synAccessSource: 'app' }, 25000).then(function (d) {
-        var data = (d && d.data) || {};
-        if (String(data.retcode) !== '0') throw new Error(data.errmsg || '挂失失败');
-        return { ok: true, msg: data.errmsg || '挂失成功' };
+    _sha256Hex: function (str) {
+      var bytes = [];
+      if (typeof TextEncoder !== 'undefined') {
+        var u8 = new TextEncoder().encode(String(str || ''));
+        for (var i = 0; i < u8.length; i++) bytes.push(u8[i]);
+      } else {
+        var enc = unescape(encodeURIComponent(String(str || '')));
+        for (var j = 0; j < enc.length; j++) bytes.push(enc.charCodeAt(j) & 255);
+      }
+      var K = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+      ];
+      var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+      var l = bytes.length * 8;
+      bytes.push(0x80);
+      while ((bytes.length % 64) !== 56) bytes.push(0);
+      var hi = Math.floor(l / 0x100000000);
+      var lo = l >>> 0;
+      bytes.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255);
+      bytes.push((lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+      var rotr = function (n, x) { return (x >>> n) | (x << (32 - n)); };
+      var W = new Array(64);
+      for (var off = 0; off < bytes.length; off += 64) {
+        for (var t = 0; t < 16; t++) {
+          W[t] = ((bytes[off + t * 4] << 24) | (bytes[off + t * 4 + 1] << 16) |
+                  (bytes[off + t * 4 + 2] << 8) | bytes[off + t * 4 + 3]) >>> 0;
+        }
+        for (var t2 = 16; t2 < 64; t2++) {
+          var s0 = rotr(7, W[t2 - 15]) ^ rotr(18, W[t2 - 15]) ^ (W[t2 - 15] >>> 3);
+          var s1 = rotr(17, W[t2 - 2]) ^ rotr(19, W[t2 - 2]) ^ (W[t2 - 2] >>> 10);
+          W[t2] = (W[t2 - 16] + s0 + W[t2 - 7] + s1) >>> 0;
+        }
+        var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (var t3 = 0; t3 < 64; t3++) {
+          var S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+          var ch = (e & f) ^ ((~e) & g);
+          var tmp1 = (h + S1 + ch + K[t3] + W[t3]) >>> 0;
+          var S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+          var maj = (a & b) ^ (a & c) ^ (b & c);
+          var tmp2 = (S0 + maj) >>> 0;
+          h = g; g = f; f = e; e = (d + tmp1) >>> 0;
+          d = c; c = b; b = a; a = (tmp1 + tmp2) >>> 0;
+        }
+        H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0;
+        H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+        H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0;
+        H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+      }
+      var out = '';
+      for (var k = 0; k < 8; k++) out += ('00000000' + H[k].toString(16)).slice(-8);
+      return out;
+    },
+
+    _cardSignParams: function (params, appId, secret) {
+      var d = new Date();
+      var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+      var ts = d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) +
+               p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds());
+      var merged = Object.assign({}, params, {
+        APP_ID: appId,
+        TIMESTAMP: ts,
+        SIGN_TYPE: 'SHA256',
+        NONCE: Math.random().toString(36).substring(2)
+      });
+      var keys = Object.keys(merged).sort();
+      var raw = '';
+      keys.forEach(function (k) {
+        if (k === 'SIGN' || k === 'SECRET_KEY') return;
+        var v = merged[k];
+        if (v || v === 0) raw += k + '=' + v + '&';
+      });
+      raw += 'SECRET_KEY=' + secret;
+      merged.SIGN = RealApi._sha256Hex(raw).toUpperCase();
+      return merged;
+    },
+
+    _ensureXzxAccount: function (cardAccount) {
+      if (cardAccount) return Promise.resolve(String(cardAccount));
+      if (_ecardAccount) return Promise.resolve(_ecardAccount);
+      return RealApi.getCampusCards().then(function (cards) {
+        var acc = (cards && cards[0] && cards[0].account) || '';
+        if (acc) {
+          _ecardAccount = acc;
+          localStorage.setItem('cauc_ecard_account', acc);
+          localStorage.setItem('cauc_ecard_account_sid', localStorage.getItem('cauc_sid') || '');
+          return acc;
+        }
+        return RealApi._ensureAccount();
       });
     },
-    cardUnlost: function (password) {
-      var acc = _ecardAccount || '';
-      if (!acc) return Promise.reject(new Error('未获取到一卡通账号，请先在校园卡页刷新一次余额'));
+
+    getCampusCards: function () {
+      return RealApi._xzxGet('/berserker-app/ykt/tsm/getCampusCards?synAccessSource=app').then(function (d) {
+        var list = (d && Array.isArray(d.card)) ? d.card : [];
+        if (list[0] && list[0].account && !_ecardAccount) {
+          _ecardAccount = list[0].account;
+          localStorage.setItem('cauc_ecard_account', _ecardAccount);
+          localStorage.setItem('cauc_ecard_account_sid', localStorage.getItem('cauc_sid') || '');
+        }
+        return list;
+      });
+    },
+
+    cardKeyboard: function () {
+      return RealApi._xzxGet('/berserker-secure/keyboard?type=Number&order=1').then(function (d) {
+        var chars = (d && Array.isArray(d.numberKeyboard))
+          ? d.numberKeyboard
+          : (d && typeof d.numberKeyboard === 'string' ? d.numberKeyboard.split('') : []);
+        if (!d || !d.uuid || !chars.length || !Array.isArray(d.numberKeyboardImage)) {
+          throw new Error('安全键盘返回格式异常');
+        }
+        return {
+          uuid: String(d.uuid),
+          numberKeyboard: chars,
+          numberKeyboardImage: d.numberKeyboardImage
+        };
+      });
+    },
+
+    cardLost: function (account) {
+      return RealApi._ensureXzxAccount(account).then(function (acc) {
+        return RealApi._bskPost(CONFIG.XZX.base + '/berserker-app/ykt/tsm/lostCard',
+          { account: acc, synAccessSource: 'app' }, 25000).then(function (d) {
+          var data = (d && d.data) || {};
+          var rc = String(data.retcode || '');
+          if (rc !== '0' && rc !== '60007') throw new Error(data.errmsg || '挂失失败');
+          return { ok: true, msg: data.errmsg || '挂失成功' };
+        });
+      });
+    },
+
+    cardUnlost: function (password, uuid, account) {
       if (!password) return Promise.reject(new Error('请输入一卡通查询密码'));
-      var uuid = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
-        var r = Math.random() * 16 | 0;
-        return (c === 'x' ? r : ((r & 0x3) | 0x8)).toString(16);
-      });
-      return RealApi._bskPost('http://ec.cauc.edu.cn/berserker-app/ykt/tsm/unlostCard',
-        { account: acc, pwd: '1$1$' + password + '$1$' + uuid,
-          pwdType: 1, synAccessSource: 'app' }, 25000).then(function (d) {
-        var data = (d && d.data) || {};
-        if (String(data.retcode) !== '0') throw new Error(data.errmsg || '解挂失败');
-        return { ok: true, msg: data.errmsg || '解挂成功' };
+      return RealApi._ensureXzxAccount(account).then(function (acc) {
+        var finalUuid = uuid || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+          var r = Math.random() * 16 | 0;
+          return (c === 'x' ? r : ((r & 0x3) | 0x8)).toString(16);
+        });
+        return RealApi._bskPost(CONFIG.XZX.base + '/berserker-app/ykt/tsm/unlostCard',
+          { account: acc, pwd: '1$1$' + password + '$1$' + finalUuid,
+            pwdType: 1, synAccessSource: 'app' }, 25000).then(function (d) {
+          var data = (d && d.data) || {};
+          var rc = String(data.retcode || '');
+          if (rc !== '0' && rc !== '60008') throw new Error(data.errmsg || '解挂失败');
+          return { ok: true, msg: data.errmsg || '解挂成功' };
+        });
       });
     },
+
+    _frontInfoAt: 0,
+    _frontInfoCache: null,
+    _getFrontConfig: function () {
+      var now = Date.now();
+      if (RealApi._frontInfoCache && (now - RealApi._frontInfoAt) < 600000) {
+        return Promise.resolve(RealApi._frontInfoCache);
+      }
+      return Net.request(CONFIG.XZX.base + '/berserker-app/frontInfo?synAccessSource=app', {
+        method: 'GET', timeout: 10000
+      }).then(function (res) {
+        var d = res.json ? res.json() : JSON.parse(res.text());
+        var fcStr = d && d.data && d.data.getFrontConfig;
+        var fc = typeof fcStr === 'string' ? JSON.parse(fcStr) : (fcStr || {});
+        RealApi._frontInfoCache = fc;
+        RealApi._frontInfoAt = Date.now();
+        return fc;
+      }).catch(function () { return {}; });
+    },
+
+    cardRechargeOrder: function (amount, cardAccount) {
+      var amt = Number(amount);
+      if (!(amt > 0 && amt <= 9999)) {
+        return Promise.reject(new Error('请输入有效充值金额（0.01 ~ 9999 元）'));
+      }
+      var amtVal = String(parseFloat(amt.toFixed(2)));
+      return Promise.all([
+        RealApi._xzxLogin(),
+        RealApi._ensureXzxAccount(cardAccount),
+        RealApi._getFrontConfig()
+      ]).then(function (r) {
+        var tok = r[0], acc = r[1], fc = r[2] || {};
+        var appId = '56321';
+        var secret = '0osTIhce7uPvDKHz6aa67bhCukaKoYl4';
+        var fields = RealApi._cardSignParams({
+          feeitemid: String(fc.recharge || '401'),
+          appid: appId,
+          tranamt: amtVal,
+          source: 'app',
+          'synjones-auth': 'bearer ' + tok,
+          yktcard: acc,
+          synAccessSource: 'app',
+          abstracts: JSON.stringify({ type: 'recharge' })
+        }, appId, secret);
+        return {
+          ok: true,
+          cashier: {
+            url: CONFIG.XZX.base + '/charge/order/thirdOrder',
+            fields: fields
+          }
+        };
+      });
+    },
+
+    getPayInfo: function () {
+      return RealApi._xzxGet('/berserker-app/ykt/tsm/codebarPayinfo?synAccessSource=app')
+        .then(function (list) {
+          if (Array.isArray(list) && list.length > 0) return list;
+          return [];
+        }).catch(function () { return []; })
+        .then(function (list) {
+          if (list.length > 0) return list;
+          return RealApi.getCampusCards().then(function (cards) {
+            return (cards || []).map(function (c, i) {
+              return {
+                id: c.account || ('card-' + i),
+                account: c.account || '',
+                payacc: '###',
+                paytype: '1',
+                name: c.cardname || '校园卡账户',
+                sno: c.sno || '',
+                status: Number(c.lostflag) === 1 ? 0 : 1,
+                lostflag: Number(c.lostflag || 0),
+                voucherStatus: 0
+              };
+            });
+          });
+        });
+    },
+
+    getPayCodeBatch: function (opt) {
+      opt = opt || {};
+      return RealApi._ensureXzxAccount(opt.account).then(function (acc) {
+        var qs = 'account=' + encodeURIComponent(acc) +
+                 '&payacc=' + encodeURIComponent(opt.payacc || '###') +
+                 '&paytype=' + encodeURIComponent(String(opt.paytype || '1'));
+        if (opt.codeType) qs += '&codeType=' + encodeURIComponent(opt.codeType);
+        return RealApi._xzxGet('/berserker-app/ykt/tsm/batchGetBarCodeGet?' + qs).then(function (d) {
+          var list = (d && Array.isArray(d.barcode)) ? d.barcode : [];
+          if (!list.length) throw new Error((d && d.errmsg) || '未获取到付款码');
+          return {
+            expires: Number((d && d.expires) || 60),
+            barcode: list
+          };
+        });
+      });
+    },
+    _shkToken: '',
+    _shkAt: 0,
+    _shkReqOnce: function (path, body, token) {
+      var reqUrl = CONFIG.ECARD.base + '/shk/api/mobile' + path;
+      var headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = 'Bearer ' + token;
+      return Net.request(reqUrl, {
+        method: 'POST',
+        headers: headers,
+        data: JSON.stringify(body || {}),
+        timeout: 15000,
+        noHub: true
+      }).then(function (res) {
+        if (res.status === 401) {
+          var e401 = new Error('捡获卡会话已过期');
+          e401.shkExpired = true;
+          throw e401;
+        }
+        var d = null;
+        try { d = res.json ? res.json() : JSON.parse(res.text()); } catch (e) {}
+        if (!d || typeof d.code === 'undefined') throw new Error('捡获卡服务返回异常');
+        return d;
+      });
+    },
+
+    _shkLogin: function (force) {
+      if (!force && RealApi._shkToken && (Date.now() - RealApi._shkAt) < 20 * 60 * 1000) {
+        return Promise.resolve(RealApi._shkToken);
+      }
+      return RealApi._xzxLogin().then(function (tok) {
+        return RealApi._shkReqOnce('/Login/MobileLogin', { source: 8, data: tok, type: 0 }, '');
+      }).then(function (d) {
+        var tk = d && d.data && d.data.token;
+        if (d.code !== 0 || !tk) throw new Error((d && d.msg) || '捡获卡登录失败');
+        RealApi._shkToken = tk;
+        RealApi._shkAt = Date.now();
+        return tk;
+      });
+    },
+
+    getFoundCards: function (opt) {
+      opt = opt || {};
+      var body = {
+        isPage: true,
+        pageIndex: opt.pageIndex || 1,
+        pageSize: opt.pageSize || 20,
+        orders: '',
+        conditions: { data: String(opt.keyword || '').trim() }
+      };
+      var run = function (forceLogin) {
+        return RealApi._shkLogin(forceLogin).then(function (tk) {
+          return RealApi._shkReqOnce('/Find/QueryByPage', body, tk);
+        });
+      };
+      return run(false).catch(function (e) {
+        if (e && e.shkExpired) {
+          RealApi._shkToken = ''; RealApi._shkAt = 0;
+          return run(true);
+        }
+        throw e;
+      }).then(function (d) {
+        if (d.code !== 0) throw new Error(d.msg || '查询捡获卡失败');
+        var pg = d.page || {};
+        var rows = Array.isArray(pg.data) ? pg.data : [];
+        return {
+          total: Number(pg.count || 0),
+          list: rows.map(function (r) {
+            return {
+              name: String(r.FROMNAME || '').trim(),
+              sno: String(r.SNO || '').trim(),
+              addr: String(r.ADDR || '').trim(),
+              time: String(r.DATETIME || '').trim(),
+              tel: String(r.TEL || '').trim()
+            };
+          })
+        };
+      });
+    },
+
     cardFoundUrl: function () {
       var LW = (window.Capacitor && window.Capacitor.Plugins
                 && window.Capacitor.Plugins.LoginWebView) || null;
@@ -4598,6 +5557,7 @@
       SelfService._devCache = null; SelfService._devCacheAt = 0;
       Grad.clear();
       Venue.clear();
+      Shuttle.clear();
       ['cauc_kb_cache_v1', 'cauc_exams_cache', 'cauc_xsxx', 'cauc_xsxx_at',
        'cauc_ecard_account', 'cauc_ecard_account_sid'].forEach(function (k) {
         try { localStorage.removeItem(k); } catch (e) {}
@@ -4617,7 +5577,16 @@
     venueOrders: function (page, archived) { return Venue.orders(page, archived); },
     venueOrderDetail: function (order) { return Venue.orderDetail(order); },
     venueCancel: function (order) { return Venue.cancel(order); },
-    venueCheckInCodes: function (orderId) { return Venue.checkInCodes(orderId); }
+    venueCheckInCodes: function (orderId) { return Venue.checkInCodes(orderId); },
+    shuttleAvailability: function (trip, nowMs) { return Shuttle.availability(trip, nowMs); },
+    shuttleSettings: function () { return Shuttle.settings(); },
+    shuttleTimetableImage: function (src) { return Shuttle.timetableImage(src); },
+    shuttleRoutes: function (date) { return Shuttle.routes(date); },
+    shuttleTrips: function (route, date, cutoffMinutes) { return Shuttle.trips(route, date, cutoffMinutes); },
+    shuttleNotice: function () { return Shuttle.notice(); },
+    shuttleBook: function (trip) { return Shuttle.book(trip); },
+    shuttleOrders: function (page) { return Shuttle.orders(page); },
+    shuttleCancel: function (order) { return Shuttle.cancel(order); }
   };
 
 
@@ -4661,6 +5630,15 @@
     venueCheckInCodes: function (orderId) { return Impl.venueCheckInCodes(orderId); },
     _parseGradSchedule: function (grid) { return Grad.parseSchedule(grid); },
     _parseVenueSlot: function (slot, date, deadline, now) { return Venue.parseSlot(slot, date, deadline, now); },
+    shuttleAvailability: function (trip, nowMs) { return Impl.shuttleAvailability(trip, nowMs); },
+    shuttleSettings: function () { return Impl.shuttleSettings(); },
+    shuttleTimetableImage: function (src) { return Impl.shuttleTimetableImage(src); },
+    shuttleRoutes: function (date) { return Impl.shuttleRoutes(date); },
+    shuttleTrips: function (route, date, cutoffMinutes) { return Impl.shuttleTrips(route, date, cutoffMinutes); },
+    shuttleNotice: function () { return Impl.shuttleNotice(); },
+    shuttleBook: function (trip) { return Impl.shuttleBook(trip); },
+    shuttleOrders: function (page) { return Impl.shuttleOrders(page); },
+    shuttleCancel: function (order) { return Impl.shuttleCancel(order); },
     getStudent: function () { return Impl.getStudent(); },
     getWeekCourses: function (w) { return Impl.getWeekCourses(w); },
     getAllCourses: function () { return Impl.getAllCourses(); },
@@ -4672,10 +5650,16 @@
     },
     netMyIp: function (fresh) { return CampusNet._myIp(!!fresh); },
     getCard: function () { return Impl.getCard(); },
-    cardLost: function () { return Impl.cardLost(); },
+    getCampusCards: function () { return Impl.getCampusCards(); },
+    cardKeyboard: function () { return Impl.cardKeyboard(); },
+    cardLost: function (account) { return Impl.cardLost(account); },
     jxpjProbe: function () { return Impl.jxpjProbe(); },
     jxpjLogin: function (sid, pwd, yzm) { return Impl.jxpjLogin(sid, pwd, yzm); },
-    cardUnlost: function (password) { return Impl.cardUnlost(password); },
+    cardUnlost: function (password, uuid, account) { return Impl.cardUnlost(password, uuid, account); },
+    cardRechargeOrder: function (amount, cardAccount) { return Impl.cardRechargeOrder(amount, cardAccount); },
+    getPayInfo: function () { return Impl.getPayInfo(); },
+    getPayCodeBatch: function (opt) { return Impl.getPayCodeBatch(opt); },
+    getFoundCards: function (opt) { return Impl.getFoundCards(opt); },
     cardFoundUrl: function () { return Impl.cardFoundUrl(); },
     cardOpsUrl: function () { return Impl.cardOpsUrl(); },
     getCalendar: function () { return Impl.getCalendar(); },

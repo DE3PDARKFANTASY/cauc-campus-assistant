@@ -137,6 +137,7 @@
           connectTimeout: timeout,
           readTimeout: timeout
         };
+        if (opts.responseType) cfg.responseType = opts.responseType;
         if (opts.disableRedirects) cfg.disableRedirects = true;
         if (opts.redirect === 'manual') cfg.disableRedirects = true;
         return new Promise(function (resolve, reject) {

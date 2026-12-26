@@ -52,7 +52,94 @@ public class LoginWebViewActivity extends AppCompatActivity {
     public static final String EXTRA_AUTO_EVAL = "autoEval";
 
     public static final String EXTRA_PAY = "pay";
-    private static final String EVAL_AUTO_JS = "(function(){\nif(window.__evalAutoRunning)return;window.__evalAutoRunning=true;\nvar sleep=function(ms){return new Promise(function(r){setTimeout(r,ms)})};\nvar pick=function(){\n  var radios=[].slice.call(document.querySelectorAll('.jqradio'));\n  var groups={};\n  radios.forEach(function(r){var k=r.name||('q'+radios.indexOf(r));(groups[k]=groups[k]||[]).push(r);});\n  Object.keys(groups).forEach(function(k){\n    var opts=groups[k];\n    var idx=Math.random()<0.65?1:0;\n    var el=opts[idx]||opts[0];\n    if(el&&el.click){el.click();}\n  });\n};\nvar guard=0;\nvar run=function(){\n  if(guard++>60){alert('\u8bc4\u6559\u81ea\u52a8\u6d41\u7a0b\u7ed3\u675f\uff08\u8d85\u65f6\u4fdd\u62a4\uff09');return;}\n  sleep(3000).then(function(){\n    var tasks=[].slice.call(document.querySelectorAll('button')).filter(function(b){return (b.textContent||'').indexOf('\u6211\u8981\u8bc4\u4ef7')>=0;});\n    if(!tasks.length){\n      var tab=document.querySelector(\"a[status='0']\");\n      if(tab){tab.click();return sleep(2000).then(run);}\n      alert('\u8bc4\u6559\u5b8c\u6210\u6216\u6682\u65e0\u4efb\u52a1');return;\n    }\n    tasks[0].click();\n    return sleep(3000).then(function(){pick();return sleep(600);}).then(function(){\n      var sb=document.getElementById('but_tj');\n      if(sb){sb.click();}\n      return sleep(2000);\n    }).then(function(){\n      var ok=document.querySelector('.layui-layer-btn0,.bootbox-accept,#btn_ok');\n      if(ok){ok.click();}\n      return sleep(2000);\n    }).then(function(){\n      var tab=document.querySelector(\"a[status='0']\");\n      if(tab){tab.click();}\n      run();\n    });\n  });\n};\nrun();\n})();";
+    private static final int AUTO_EVAL_MAX = 40;
+    private static final String EVAL_LIST_INSPECT_JS =
+        "(function(){try{" +
+        "var dj=document.getElementById('djzt');" +
+        "var st=dj?String(dj.value||''):'';" +
+        "if(!st){var act=document.querySelector('.am-tabs-nav li.am-active a[status],.am-tabs-nav li.nav_active a[status]');if(act)st=act.getAttribute('status')||'';}" +
+        "if(!st){st=(location.search.indexOf('query.status=1')>=0)?'1':'0';}" +
+        "var btns=[].slice.call(document.querySelectorAll('button'));" +
+        "var tasks=[];" +
+        "for(var i=0;i<btns.length;i++){" +
+        "  var b=btns[i];" +
+        "  if((b.textContent||'').indexOf('我要评价')>=0){" +
+        "    var oc=String(b.getAttribute('onclick')||'');" +
+        "    var rowTxt='';try{var td=b.closest('tr');rowTxt=td?td.innerText.replace(/\\s+/g,' ').slice(0,40):'';}catch(e){}" +
+        "    tasks.push({idx:i,key:oc||rowTxt||('btn'+i)});" +
+        "  }" +
+        "}" +
+        "var curP=1;" +
+        "var np=document.getElementById('nowPage');" +
+        "var tp=document.getElementById('toPage');" +
+        "if(np&&parseInt(np.value,10)>0){curP=parseInt(np.value,10);}" +
+        "else if(tp&&parseInt(tp.value,10)>0){curP=parseInt(tp.value,10);}" +
+        "else{var ap=document.querySelector('.am-pagination li.am-active a,.pagination .active');if(ap&&/^\\s*\\d+\\s*$/.test(ap.textContent||''))curP=parseInt(ap.textContent,10);}" +
+        "var nextPage=null;" +
+        "var pLinks=[].slice.call(document.querySelectorAll('a[onclick*=\"wjdc_xc_result_toPager\"]'));" +
+        "for(var j=0;j<pLinks.length;j++){" +
+        "  var m=/wjdc_xc_result_toPager\\((\\d+)\\)/.exec(String(pLinks[j].getAttribute('onclick')||''));" +
+        "  if(m){var pv=parseInt(m[1],10);if(pv>curP&&(nextPage===null||pv<nextPage))nextPage=pv;}" +
+        "}" +
+        "return JSON.stringify({status:st,curPage:curP,tasks:tasks,nextPage:nextPage});" +
+        "}catch(e){return JSON.stringify({err:String(e)});}})()";
+
+    private static final String EVAL_DETAIL_FILL_JS =
+        "(function(){try{" +
+        "if(window.__evalDetailSubmitted)return 'submitted';" +
+        "var fields=[].slice.call(document.querySelectorAll('.field[type]'));" +
+        "var qFields=fields.filter(function(f){var t=f.getAttribute('type');return t==='DX'||t==='DXZH'||t==='DXS'||t==='DXSZH'||t==='DHWB'||t==='DHWBS';});" +
+        "if(!qFields.length)return 'waiting';" +
+        "var dxFields=fields.filter(function(f){var t=f.getAttribute('type');return t==='DX'||t==='DXZH';});" +
+        "var n=dxFields.length;" +
+        "var picks=[];" +
+        "if(n>0){" +
+        "  var bCnt=n===1?1:(n===2?2:Math.min(n-1,Math.max(Math.floor(n/2)+1,Math.round(n*0.65))));" +
+        "  for(var i=0;i<n;i++)picks.push(i<bCnt?1:0);" +
+        "  for(var k=picks.length-1;k>0;k--){var r=Math.floor(Math.random()*(k+1));var tmp=picks[k];picks[k]=picks[r];picks[r]=tmp;}" +
+        "}" +
+        "var dxIdx=0,aCnt=0,bPick=0;" +
+        "for(var j=0;j<qFields.length;j++){" +
+        "  var f=qFields[j],t=f.getAttribute('type'),req=f.getAttribute('req')==='1';" +
+        "  if(t==='DX'||t==='DXZH'){" +
+        "    var want=picks[dxIdx++]||0;" +
+        "    var checked=f.querySelector('input[type=radio]:checked');" +
+        "    if(!checked){" +
+        "      var opts=[].slice.call(f.querySelectorAll('div.ui-radio'));" +
+        "      var maxIdx=(t==='DXZH'&&opts.length>2)?opts.length-2:opts.length-1;" +
+        "      var idx=Math.min(want,Math.max(0,maxIdx));" +
+        "      var target=opts[idx]||opts[0];" +
+        "      if(target){" +
+        "        target.click();" +
+        "        var inp=target.querySelector('input[type=radio]');" +
+        "        if(inp&&!inp.checked){inp.checked=true;}" +
+        "      }" +
+        "      if(idx===0)aCnt++;else if(idx===1)bPick++;" +
+        "    }" +
+        "  }else if(t==='DXS'||t==='DXSZH'){" +
+        "    if(req&&!f.querySelector('input[type=checkbox]:checked')){" +
+        "      var cb=f.querySelector('div.ui-checkbox');if(cb)cb.click();" +
+        "    }" +
+        "  }else if(t==='DHWB'||t==='DHWBS'){" +
+        "    if(req){" +
+        "      var ti=f.querySelector('input[type=text],textarea');" +
+        "      if(ti&&!String(ti.value||'').replace(/\\s+/g,''))ti.value='无';" +
+        "    }" +
+        "  }" +
+        "}" +
+        "var ok=true;try{if(typeof window.validate==='function')ok=!!window.validate();}catch(e){}" +
+        "if(!ok)return 'invalid';" +
+        "return JSON.stringify({ready:true,n:n,a:aCnt,b:bPick});" +
+        "}catch(e){return 'err:'+String(e);}})()";
+
+    private static final String EVAL_DETAIL_SUBMIT_JS =
+        "(function(){try{" +
+        "if(window.__evalDetailSubmitted)return 'dup';" +
+        "window.__evalDetailSubmitted=true;" +
+        "if(typeof window.wjSubmitCheckMe==='function'){window.wjSubmitCheckMe();return 'fn';}" +
+        "var sb=document.getElementById('but_tj');if(sb){sb.click();return 'btn';}" +
+        "return 'nobtn';" +
+        "}catch(e){return 'err:'+String(e);}})()";
 
     private static final String REJECT_JS =
         "(function(){try{var t=document.body?String(document.body.innerText||''):'';" +
@@ -73,6 +160,11 @@ public class LoginWebViewActivity extends AppCompatActivity {
     private boolean mapCampus = false;
     private boolean mapCampusExplicit = false;
     private boolean autoEval = false;
+    private int autoEvalCount = 0;
+    private int autoEvalTabFlips = 0;
+    private int autoEvalDetailGen = 0;
+    private final java.util.Set<String> autoEvalAttempted = new java.util.HashSet<String>();
+    private final java.util.Set<Integer> autoEvalVisitedPages = new java.util.HashSet<Integer>();
     private boolean triedBounceClose = false;
 
     private static volatile boolean sMapCampus = false;
@@ -475,6 +567,15 @@ public class LoginWebViewActivity extends AppCompatActivity {
                     try { v.stopLoading(); } catch (Throwable ignored) {}
                     return;
                 }
+                if (autoEval && url != null && autoEvalTabFlips < 3) {
+                    String lu = url.toLowerCase();
+                    if (lu.contains("result_endingclasslist") && lu.contains("query.status=1")) {
+                        autoEvalTabFlips++;
+                        try { v.stopLoading(); } catch (Throwable ignored) {}
+                        v.loadUrl("https://www.cauc.edu.cn/jxpj/inspection_mobile/result_endingClassList.html?type=XSJKPJ&query.status=0");
+                        return;
+                    }
+                }
                 injectFromHub(url);
                 super.onPageStarted(v, url, favicon);
             }
@@ -486,8 +587,8 @@ public class LoginWebViewActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String u) {
                 harvestToHub(u);
-                if (autoEval && u != null && u.contains("result_endingClassList")) {
-                    view.evaluateJavascript(EVAL_AUTO_JS, null);
+                if (autoEval && u != null && !closed) {
+                    handleAutoEvalPage(view, u);
                 }
                 if (titleView != null && u != null) {
                     String host = u.replaceFirst("^https?://", "").split("/")[0];
@@ -760,6 +861,171 @@ public class LoginWebViewActivity extends AppCompatActivity {
         handler.postDelayed(r, 300);
     }
 
+    private void handleAutoEvalPage(final WebView view, final String u) {
+        if (!autoEval || closed || view == null || u == null) return;
+        final String low = u.toLowerCase();
+        if (low.contains("login")) return;
+        if (low.contains("wjdc_mobile/index_initmenu")) {
+            view.loadUrl("https://www.cauc.edu.cn/jxpj/inspection_mobile/result_endingClassList.html?type=XSJKPJ&query.status=0");
+            return;
+        }
+        if (low.contains("result_endingclasslist")) {
+            autoEvalDetailGen++;
+            handleAutoEvalList(view);
+            return;
+        }
+        if (low.contains("result_endingclassdetail")) {
+            final int gen = ++autoEvalDetailGen;
+            pollAutoEvalDetail(view, gen, 0);
+            return;
+        }
+        if (low.contains("result_saveendingclasswjda")) {
+            autoEvalDetailGen++;
+            view.loadUrl("https://www.cauc.edu.cn/jxpj/inspection_mobile/result_endingClassList.html?type=XSJKPJ&query.status=0");
+        }
+    }
+
+    private void handleAutoEvalList(final WebView view) {
+        if (!autoEval || closed || view == null) return;
+        view.evaluateJavascript(EVAL_LIST_INSPECT_JS, new ValueCallback<String>() {
+            @Override public void onReceiveValue(String raw) {
+                if (!autoEval || closed || webView == null) return;
+                String json = unwrapJsString(raw);
+                android.util.Log.i("CaucWV", "[autoEval:list] " + json);
+                try {
+                    JSONObject obj = new JSONObject(json);
+                    if (obj.has("err")) {
+                        finishAutoEval("自动评教读取列表失败：" + obj.optString("err"));
+                        return;
+                    }
+                    String status = obj.optString("status", "0");
+                    if ("1".equals(status)) {
+                        if (autoEvalTabFlips++ < 3) {
+                            webView.evaluateJavascript(
+                                "(function(){var a=document.querySelector(\"a[status='0']\");if(a){a.click();return '1';}return '0';})()",
+                                null);
+                        } else {
+                            finishAutoEval("未能切换回「未评价」列表，已停止自动评教");
+                        }
+                        return;
+                    }
+                    autoEvalTabFlips = 0;
+                    int curPage = obj.optInt("curPage", 1);
+                    if (curPage < 1) curPage = 1;
+                    autoEvalVisitedPages.add(curPage);
+                    org.json.JSONArray tasks = obj.optJSONArray("tasks");
+                    if (tasks != null) {
+                        for (int i = 0; i < tasks.length(); i++) {
+                            JSONObject t = tasks.optJSONObject(i);
+                            if (t == null) continue;
+                            String key = t.optString("key", "");
+                            final int idx = t.optInt("idx", -1);
+                            if (idx < 0 || key.isEmpty() || autoEvalAttempted.contains(key)) continue;
+                            if (autoEvalCount >= AUTO_EVAL_MAX) {
+                                finishAutoEval("已达到单次自动评教上限（" + AUTO_EVAL_MAX + " 门）");
+                                return;
+                            }
+                            autoEvalAttempted.add(key);
+                            autoEvalVisitedPages.clear();
+                            autoEvalCount++;
+                            Toast.makeText(LoginWebViewActivity.this,
+                                    "正在自动评教第 " + autoEvalCount + " 门…", Toast.LENGTH_SHORT).show();
+                            webView.evaluateJavascript(
+                                "(function(){var b=document.querySelectorAll('button')[" + idx + "];if(b)b.click();})()",
+                                null);
+                            return;
+                        }
+                    }
+                    if (!obj.isNull("nextPage") && autoEvalCount < AUTO_EVAL_MAX) {
+                        final int np = obj.optInt("nextPage", -1);
+                        if (np > curPage && !autoEvalVisitedPages.contains(np) && autoEvalVisitedPages.size() < 10) {
+                            autoEvalVisitedPages.add(np);
+                            webView.evaluateJavascript(
+                                "(function(){if(typeof wjdc_xc_result_toPager==='function')wjdc_xc_result_toPager(" + np + ");})()",
+                                null);
+                            return;
+                        }
+                    }
+                    finishAutoEval(autoEvalCount > 0
+                            ? "自动评教完成，本次已提交 " + autoEvalCount + " 门课程"
+                            : "暂无可评价的课程");
+                } catch (Throwable t) {
+                    finishAutoEval("自动评教解析列表失败");
+                }
+            }
+        });
+    }
+
+    private void pollAutoEvalDetail(final WebView view, final int gen, final int tries) {
+        if (!autoEval || closed || view == null || gen != autoEvalDetailGen) return;
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!autoEval || closed || webView == null || gen != autoEvalDetailGen) return;
+                webView.evaluateJavascript(EVAL_DETAIL_FILL_JS, new ValueCallback<String>() {
+                    @Override public void onReceiveValue(String raw) {
+                        if (!autoEval || closed || webView == null || gen != autoEvalDetailGen) return;
+                        String res = unwrapJsString(raw);
+                        android.util.Log.i("CaucWV", "[autoEval:detail try=" + tries + "] " + res);
+                        if ("waiting".equals(res)) {
+                            if (tries < 50) pollAutoEvalDetail(webView, gen, tries + 1);
+                            else finishAutoEval("问卷加载超时，已停止自动评教");
+                            return;
+                        }
+                        if ("submitted".equals(res)) return;
+                        if (res.startsWith("{")) {
+                            handler.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    if (!autoEval || closed || webView == null || gen != autoEvalDetailGen) return;
+                                    webView.evaluateJavascript(EVAL_DETAIL_SUBMIT_JS, new ValueCallback<String>() {
+                                        @Override public void onReceiveValue(String sr) {
+                                            android.util.Log.i("CaucWV", "[autoEval:submit] " + sr);
+                                        }
+                                    });
+                                }
+                            }, 100);
+                            return;
+                        }
+                        finishAutoEval("自动填答未通过校验（" + res + "），请手动确认");
+                    }
+                });
+            }
+        }, 150);
+    }
+
+    private void finishAutoEval(final String msg) {
+        if (!autoEval) return;
+        autoEval = false;
+        autoEvalDetailGen++;
+        android.util.Log.i("CaucWV", "[autoEval:done] " + msg);
+        try { if (titleView != null) titleView.setText("自动评教已结束"); } catch (Throwable ignored) {}
+        try { Toast.makeText(LoginWebViewActivity.this, msg, Toast.LENGTH_LONG).show(); }
+        catch (Throwable ignored) {}
+        if (!closed && !isFinishing()) {
+            try {
+                new androidx.appcompat.app.AlertDialog.Builder(LoginWebViewActivity.this)
+                    .setTitle("自动评教")
+                    .setMessage(msg)
+                    .setPositiveButton("返回 App", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            finishWith(true);
+                        }
+                    })
+                    .setNegativeButton("留在页面", null)
+                    .show();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String unwrapJsString(String raw) {
+        if (raw == null || "null".equals(raw)) return "";
+        try {
+            if (raw.startsWith("\"") && raw.endsWith("\"")) {
+                return new org.json.JSONArray("[" + raw + "]").getString(0);
+            }
+        } catch (Throwable ignored) {}
+        return raw;
+    }
+
     private boolean looksLoggedIn(String u) {
         if (u == null) return false;
         String low = u.toLowerCase();
@@ -769,6 +1035,7 @@ public class LoginWebViewActivity extends AppCompatActivity {
             return false;
         }
         if (low.contains("site-nav")) return true;
+        if (low.contains("/jxpj/")) return true;
         for (String d : domains) {
             String suffix = "." + d.toLowerCase();
             if (low.startsWith("http://") || low.startsWith("https://")) {
